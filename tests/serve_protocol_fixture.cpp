@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -54,6 +55,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using json = nlohmann::ordered_json;
@@ -214,6 +216,144 @@ struct ScriptedBackend : vx::serve::Backend {
   vx::serve::BackendStats stats() const override {
     std::lock_guard lk(mu);
     return st;
+  }
+};
+
+// Holds the engine mutex throughout a gated prefill while publishing observability
+// snapshots through the same independent lock/atomic scheme as Mistral5GpuBackend.
+struct BlockingPrefillSnapshotBackend final : public vx::serve::Backend {
+  vx::serve::BackendInfo bi;
+  mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
+  vx::serve::BackendStats st_{};
+  vx::serve::BackendStats cached_st_{};
+  uint64_t engine_prefill_tokens_ = 0;
+  uint64_t cached_engine_prefill_tokens_ = 0;
+  std::atomic<bool> sleeping_{false};
+
+  std::mutex gate_mu_;
+  std::condition_variable gate_cv_;
+  bool prefill_entered = false;
+  bool release_prefill_requested = false;
+  bool slot_open = false;
+  size_t slot_position = 0;
+
+  BlockingPrefillSnapshotBackend(int32_t n_vocab, int32_t eos_id) {
+    bi.name = "blocking-prefill-snapshot";
+    bi.n_vocab = n_vocab;
+    bi.eos = {eos_id};
+    bi.max_slots = 1;
+    bi.max_context = 4096;
+    bi.max_rows = 4;
+    bi.prefill_rows = 4096;
+    bi.mode = "default";
+  }
+
+  const vx::serve::BackendInfo& info() const override { return bi; }
+
+  int open() override {
+    std::lock_guard lk(mu_);
+    if (slot_open || sleeping_.load(std::memory_order_acquire)) return -1;
+    slot_open = true;
+    slot_position = 0;
+    return 0;
+  }
+
+  void close(int slot) override {
+    std::lock_guard lk(mu_);
+    if (slot == 0) {
+      slot_open = false;
+      slot_position = 0;
+    }
+  }
+
+  int position(int slot) const override {
+    std::lock_guard lk(mu_);
+    return slot == 0 ? static_cast<int>(slot_position) : 0;
+  }
+
+  bool wait_until_prefill_entered() {
+    std::unique_lock lk(gate_mu_);
+    return gate_cv_.wait_for(lk, std::chrono::seconds(5), [&] { return prefill_entered; });
+  }
+
+  void release_prefill() {
+    {
+      std::lock_guard lk(gate_mu_);
+      release_prefill_requested = true;
+    }
+    gate_cv_.notify_all();
+  }
+
+  void sync_cached_stats_locked() {
+    std::lock_guard lk(stat_mu_);
+    cached_st_ = st_;
+    cached_engine_prefill_tokens_ = engine_prefill_tokens_;
+  }
+
+  void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+    std::lock_guard engine_lk(mu_);
+    {
+      std::unique_lock gate_lk(gate_mu_);
+      prefill_entered = true;
+      gate_cv_.notify_all();
+      gate_cv_.wait(gate_lk, [&] { return release_prefill_requested; });
+    }
+    for (auto& it : items) {
+      slot_position += it.tokens.size();
+      st_.prefill_tokens += it.tokens.size();
+      engine_prefill_tokens_ += it.tokens.size();
+      if (it.want_logits) {
+        it.logits.assign(static_cast<size_t>(bi.n_vocab), -10.f);
+        it.logits[static_cast<size_t>(bi.eos[0])] = 20.f;
+      }
+    }
+    st_.prefill_ms += 25.0;
+    sync_cached_stats_locked();
+  }
+
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+    std::lock_guard engine_lk(mu_);
+    engine_prefill_tokens_ += tokens.size();
+    out.assign(8, 0.5f);
+    sync_cached_stats_locked();
+    return true;
+  }
+
+  void decode(std::vector<vx::serve::DecodeItem>& items) override {
+    std::lock_guard engine_lk(mu_);
+    ++st_.windows;
+    st_.decode_rows += items.size();
+    for (auto& it : items) it.out = {bi.eos[0]};
+    sync_cached_stats_locked();
+  }
+
+  vx::serve::BackendStats stats() const override {
+    std::lock_guard lk(stat_mu_);
+    return cached_st_;
+  }
+
+  bool sleep() override {
+    std::lock_guard lk(mu_);
+    sleeping_.store(true, std::memory_order_release);
+    return true;
+  }
+
+  bool wake() override {
+    std::lock_guard lk(mu_);
+    sleeping_.store(false, std::memory_order_release);
+    return true;
+  }
+
+  bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
+
+  std::string status_json() const override {
+    if (sleeping_.load(std::memory_order_acquire)) {
+      return "{\"arch\":\"mistral5\",\"sleeping\":true}";
+    }
+    std::lock_guard lk(stat_mu_);
+    return std::format("{{\"arch\":\"mistral5\",\"sleeping\":false,\"prefill_tokens\":{}}}",
+                       cached_engine_prefill_tokens_);
   }
 };
 
@@ -698,6 +838,146 @@ void test_http_endpoints_and_metadata() {
 
   sched.stop();
   svr.stop();
+}
+
+void test_metrics_nonblocking_during_prefill() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+  BlockingPrefillSnapshotBackend backend(tok.n_vocab(), tok.data().eos);
+  vx::serve::SchedConfig sc;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  vx::serve::Scheduler sched(backend, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "metrics-lock-split";
+  ac.reuse = false;
+  ac.share_system_prompt = false;
+  ac.temperature = 0.f;
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  vx::serve::HttpConfig hc;
+  hc.host = "127.0.0.1";
+  hc.port = 0;
+  vx::serve::HttpServer svr(api, hc);
+  svr.start();
+  httplib::Client cli("127.0.0.1", svr.port());
+  cli.set_read_timeout(1, 0);
+
+  int chat_status = -1;
+  std::thread chat_th([&] {
+    try {
+      const std::string req = json{
+          {"model", "metrics-lock-split"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "hold prefill"}}})},
+          {"max_tokens", 1},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump();
+      chat_status = api.chat(req).reply.status;
+    } catch (const std::exception&) {
+      chat_status = -1;
+    }
+  });
+
+  const bool entered = backend.wait_until_prefill_entered();
+  const auto metric_at = [&](const char* path) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto result = cli.Get(path);
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return std::pair{std::move(result), elapsed_ms};
+  };
+  auto [metrics_during, metrics_during_ms] = metric_at("/metrics");
+  auto [status_during, status_during_ms] = metric_at("/v1/status");
+  auto [slots_during, slots_during_ms] = metric_at("/slots");
+
+  backend.release_prefill();
+  chat_th.join();
+  auto [metrics_after, metrics_after_ms] = metric_at("/metrics");
+  (void)metrics_after_ms;
+  auto status_before_embed = cli.Get("/v1/status");
+  auto embed_completed = cli.Post("/v1/embeddings", R"({"model":"metrics-lock-split","input":"embed stats"})",
+                                  "application/json");
+  auto status_after_embed = cli.Get("/v1/status");
+
+  auto wait_sleep_state = [&](bool expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (backend.sleeping() != expected && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return backend.sleeping() == expected;
+  };
+  sched.request_sleep();
+  const bool sleep_entered = wait_sleep_state(true);
+  auto metrics_sleep = cli.Get("/metrics");
+  auto status_sleep = cli.Get("/v1/status");
+  sched.request_wake();
+  const bool wake_entered = wait_sleep_state(false);
+  auto metrics_wake = cli.Get("/metrics");
+
+  sched.stop();
+  svr.stop();
+
+  // 1. The background request reached the gated prefill and completed after release.
+  check(entered && chat_status == 200, "metrics lock split #1: gated prefill entered and chat completed");
+
+  // 2. /metrics avoids mu_ and returns the previous complete snapshot within 500ms.
+  check(metrics_during && metrics_during->status == 200 && metrics_during_ms < 500.0 &&
+            metrics_during->body.find("vx_up 1\n") != std::string::npos &&
+            metrics_during->body.find("vx_sleeping 0\n") != std::string::npos &&
+            metrics_during->body.find("vx_prefill_tokens_total 0\n") != std::string::npos,
+        "metrics lock split #2: /metrics is nonblocking and returns the previous snapshot");
+
+  // 3. /v1/status and /slots also stay responsive while the engine mutex is held.
+  const json status_during_json = status_during && status_during->status == 200 ? json::parse(status_during->body) : json{};
+  const json slots_during_json = slots_during && slots_during->status == 200 ? json::parse(slots_during->body) : json{};
+  check(status_during && status_during->status == 200 && status_during_ms < 500.0 &&
+            slots_during && slots_during->status == 200 && slots_during_ms < 500.0 &&
+            status_during_json.contains("engine_detail") &&
+            status_during_json["engine_detail"].value("arch", "") == "mistral5" &&
+            slots_during_json.is_array() && !slots_during_json.empty(),
+        "metrics lock split #3: /v1/status and /slots are nonblocking with valid JSON");
+
+  // 4. Releasing prefill publishes the new cumulative token and duration snapshot.
+  const auto completed_stats = backend.stats();
+  const std::string token_metric = std::format("vx_prefill_tokens_total {}\n", completed_stats.prefill_tokens);
+  const std::string duration_metric =
+      std::format("vx_prefill_duration_seconds_total {:.6f}\n", completed_stats.prefill_ms / 1000.0);
+  check(metrics_after && metrics_after->status == 200 && completed_stats.prefill_tokens > 0 && completed_stats.prefill_ms > 0 &&
+            metrics_after->body.find(token_metric) != std::string::npos &&
+            metrics_after->body.find(duration_metric) != std::string::npos,
+        "metrics lock split #4: completed prefill publishes token and duration counters");
+
+  // 5. Embedding publishes the engine prefill-token snapshot through /v1/status.
+  const json status_before_embed_json =
+      status_before_embed && status_before_embed->status == 200 ? json::parse(status_before_embed->body) : json{};
+  const json status_after_embed_json =
+      status_after_embed && status_after_embed->status == 200 ? json::parse(status_after_embed->body) : json{};
+  const uint64_t prefill_before_embed =
+      status_before_embed_json.contains("engine_detail")
+          ? status_before_embed_json["engine_detail"].value("prefill_tokens", uint64_t{0})
+          : uint64_t{0};
+  const uint64_t prefill_after_embed =
+      status_after_embed_json.contains("engine_detail")
+          ? status_after_embed_json["engine_detail"].value("prefill_tokens", uint64_t{0})
+          : uint64_t{0};
+  check(status_before_embed && status_before_embed->status == 200 && embed_completed && embed_completed->status == 200 &&
+            status_after_embed && status_after_embed->status == 200 &&
+            status_before_embed_json.contains("engine_detail") && status_after_embed_json.contains("engine_detail") &&
+            prefill_after_embed > prefill_before_embed,
+        "metrics lock split #5: embedding publishes engine prefill_tokens through /v1/status");
+
+  // 6. Sleep/wake transitions are deadline-polled before checking metrics/status.
+  const json status_sleep_json = status_sleep && status_sleep->status == 200 ? json::parse(status_sleep->body) : json{};
+  check(sleep_entered && wake_entered && metrics_sleep && metrics_sleep->status == 200 &&
+            metrics_sleep->body.find("vx_sleeping 1\n") != std::string::npos &&
+            metrics_sleep->body.find(token_metric) != std::string::npos &&
+            status_sleep_json.contains("engine_detail") && status_sleep_json["engine_detail"].value("sleeping", false) &&
+            metrics_wake && metrics_wake->status == 200 && metrics_wake->body.find("vx_sleeping 0\n") != std::string::npos,
+        "metrics lock split #6: sleep preserves counters and wake restores vx_sleeping 0");
 }
 
 void test_dmtp_policy_host() {
@@ -8591,6 +8871,7 @@ int main() {
     test_think_without_prefill_and_budget();
     test_streaming_tool_calls_json_fallback_and_gbnf();
     test_http_endpoints_and_metadata();
+    test_metrics_nonblocking_during_prefill();
     test_configurable_http_limits();
     test_v061_cross_audit_regressions();
     test_dmtp_policy_host();
