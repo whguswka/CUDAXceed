@@ -816,9 +816,7 @@ class Mistral5GpuBackend final : public serve::Backend {
       }
       notes += std::format("mistral5: vision encoder auto-discovery skipped ({})\n", e.what());
     }
-    sync_cached_engine_info_locked();
-    sync_cached_stats_locked();
-    sleeping_.store(false, std::memory_order_release);
+    publish_engine_state_locked();
   }
 
   const serve::BackendInfo& info() const override { return info_; }
@@ -2051,9 +2049,12 @@ class Mistral5GpuBackend final : public serve::Backend {
     if (vision_enc_) vision_enc_->unload_weights();
     if (!eng_) return true;
     eng_.reset();
-    sleeping_.store(true, std::memory_order_release);
     snap_hist_.clear();
     for (auto& h : slot_hist_) h.clear();
+    {
+      std::lock_guard<std::mutex> stat_lk(stat_mu_);
+      sleeping_.store(true, std::memory_order_release);
+    }
     return true;
   }
 
@@ -2061,9 +2062,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     std::lock_guard<std::mutex> lk(mu_);
     if (eng_) return true;
     eng_ = std::make_unique<Mistral5Engine>(*mf_, mb_, cfg_);
-    sync_cached_engine_info_locked();
-    sync_cached_stats_locked();
-    sleeping_.store(false, std::memory_order_release);
+    publish_engine_state_locked();
     return true;
   }
 
@@ -2079,6 +2078,9 @@ class Mistral5GpuBackend final : public serve::Backend {
     CachedEngineInfo ei{};
     {
       std::lock_guard<std::mutex> lk(stat_mu_);
+      if (sleeping_.load(std::memory_order_relaxed)) {
+        return "{\"arch\":\"mistral5\",\"sleeping\":true}";
+      }
       es = cached_es_;
       ei = cached_ei_;
     }
@@ -2107,13 +2109,20 @@ class Mistral5GpuBackend final : public serve::Backend {
     if (pre_fetched_es || eng_) cached_es_ = es;
   }
 
-  void sync_cached_engine_info_locked() noexcept {
+  // Caller holds mu_ (or is the constructor). Publishes one complete awake generation.
+  void publish_engine_state_locked() noexcept {
     if (!eng_) return;
-    const EngineInfo& ei = eng_->info();
+    const EngineInfo& engine_info = eng_->info();
+    CachedEngineInfo new_ei{};
+    new_ei.world_size = engine_info.world_size;
+    new_ei.p2p_nvlink = engine_info.p2p_nvlink;
+    new_ei.mtp_depth = engine_info.mtp_depth;
+    const EngineStats new_es = eng_->stats();
     std::lock_guard<std::mutex> lk(stat_mu_);
-    cached_ei_.world_size = ei.world_size;
-    cached_ei_.p2p_nvlink = ei.p2p_nvlink;
-    cached_ei_.mtp_depth = ei.mtp_depth;
+    cached_ei_ = new_ei;
+    cached_st_ = st_;
+    cached_es_ = new_es;
+    sleeping_.store(false, std::memory_order_release);
   }
 
   struct StatsSyncGuard {
