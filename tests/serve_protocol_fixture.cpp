@@ -980,6 +980,328 @@ void test_metrics_nonblocking_during_prefill() {
         "metrics lock split #6: sleep preserves counters and wake restores vx_sleeping 0");
 }
 
+struct Gemma4StatusSnapshotBackend final : public vx::serve::Backend {
+  struct CachedEngineInfo {
+    int world_size = 2;
+    bool p2p_nvlink = true;
+    int kv_ram_layers = 0;
+    int dflash_block_size = 16;
+  };
+  struct CachedEngineStats {
+    uint64_t prefill_tokens = 0;
+    uint64_t decode_tokens = 0;
+    uint64_t dflash_windows = 4;
+    uint64_t dflash_accepted = 8;
+  };
+
+  vx::serve::BackendInfo info_;
+  mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
+  vx::serve::BackendStats st_{};
+  vx::serve::BackendStats cached_st_{};
+  CachedEngineInfo cached_ei_{};
+  CachedEngineStats cached_es_{};
+  std::atomic<bool> sleeping_{false};
+  int generation_ = 2;
+
+  mutable std::mutex gate_mu_;
+  mutable std::condition_variable gate_cv_;
+  mutable bool gate_armed_ = false;
+  mutable bool gate_entered_ = false;
+  mutable bool gate_released_ = false;
+
+  Gemma4StatusSnapshotBackend() {
+    info_.name = "gemma4-status-snapshot";
+    info_.n_vocab = 8;
+    info_.eos = {1};
+    info_.max_slots = 1;
+    info_.max_context = 4096;
+    info_.max_rows = 1;
+    publish_engine_state_locked(2, 120, 45);
+  }
+
+  const vx::serve::BackendInfo& info() const override { return info_; }
+  int open() override { return sleeping() ? -1 : 0; }
+  void close(int slot) override { (void)slot; }
+  int position(int slot) const override { return slot == 0 ? 0 : -1; }
+  void prefill(std::vector<vx::serve::PrefillItem>& items) override { (void)items; }
+  void decode(std::vector<vx::serve::DecodeItem>& items) override { (void)items; }
+
+  vx::serve::BackendStats stats() const override {
+    std::lock_guard lk(stat_mu_);
+    return cached_st_;
+  }
+
+  bool sleep() override {
+    std::lock_guard engine_lk(mu_);
+    if (sleeping_.load(std::memory_order_relaxed)) return true;
+    std::lock_guard stat_lk(stat_mu_);
+    sleeping_.store(true, std::memory_order_release);
+    return true;
+  }
+
+  bool wake() override {
+    std::lock_guard engine_lk(mu_);
+    if (!sleeping_.load(std::memory_order_relaxed)) return true;
+    const int next = generation_ + 1;
+    publish_engine_state_locked(next, static_cast<uint64_t>(next) * 100, static_cast<uint64_t>(next) * 10);
+    return true;
+  }
+
+  bool wake_with_stats(int kv_ram_layers, uint64_t prefill_tokens, uint64_t decode_tokens) {
+    std::lock_guard engine_lk(mu_);
+    publish_engine_state_locked(kv_ram_layers, prefill_tokens, decode_tokens);
+    return true;
+  }
+
+  bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
+
+  std::string status_json() const override {
+    if (sleeping_.load(std::memory_order_acquire)) {
+      return "{\"arch\":\"gemma4\",\"sleeping\":true}";
+    }
+    {
+      std::unique_lock gate_lk(gate_mu_);
+      if (gate_armed_) {
+        gate_armed_ = false;
+        gate_entered_ = true;
+        gate_cv_.notify_all();
+        if (!gate_cv_.wait_for(gate_lk, std::chrono::seconds(5), [&] { return gate_released_; })) {
+          throw std::runtime_error("gemma4 status gate release timed out");
+        }
+      }
+    }
+    CachedEngineStats es{};
+    CachedEngineInfo ei{};
+    {
+      std::lock_guard stat_lk(stat_mu_);
+      if (sleeping_.load(std::memory_order_relaxed)) {
+        return "{\"arch\":\"gemma4\",\"sleeping\":true}";
+      }
+      es = cached_es_;
+      ei = cached_ei_;
+    }
+    const double etau = es.dflash_windows > 0
+                            ? 1.0 + static_cast<double>(es.dflash_accepted) / static_cast<double>(es.dflash_windows)
+                            : 1.0;
+    return std::format(
+        "{{\"arch\":\"gemma4\",\"world\":{},\"p2p\":{},\"offloading\":{},\"expert_residency\":{:.4f},"
+        "\"kv_ram_layers\":{},\"dflash\":{},\"dflash_block\":{},\"dflash_etau\":{:.3f},\"prefill_tokens\":{},\"decode_tokens\":{}}}",
+        ei.world_size,
+        ei.p2p_nvlink ? "true" : "false",
+        "false",
+        1.0,
+        ei.kv_ram_layers,
+        "true",
+        ei.dflash_block_size,
+        etau,
+        es.prefill_tokens,
+        es.decode_tokens);
+  }
+
+  void pause_status_after_first_check() {
+    std::lock_guard lk(gate_mu_);
+    gate_armed_ = true;
+    gate_entered_ = false;
+    gate_released_ = false;
+  }
+
+  bool wait_until_status_first_check() {
+    std::unique_lock lk(gate_mu_);
+    return gate_cv_.wait_for(lk, std::chrono::seconds(5), [&] { return gate_entered_; });
+  }
+
+  void release_status_after_first_check() {
+    {
+      std::lock_guard lk(gate_mu_);
+      gate_released_ = true;
+    }
+    gate_cv_.notify_all();
+  }
+
+ private:
+  void publish_engine_state_locked(int kv_ram_layers, uint64_t prefill_tokens, uint64_t decode_tokens) {
+    CachedEngineInfo new_ei{};
+    new_ei.kv_ram_layers = kv_ram_layers;
+    CachedEngineStats new_es{};
+    new_es.prefill_tokens = prefill_tokens;
+    new_es.decode_tokens = decode_tokens;
+    std::lock_guard stat_lk(stat_mu_);
+    cached_ei_ = new_ei;
+    cached_st_ = st_;
+    cached_es_ = new_es;
+    sleeping_.store(false, std::memory_order_release);
+    generation_ = kv_ram_layers;
+  }
+};
+
+struct Hy4StatsOnlySnapshotBackend final : public vx::serve::Backend {
+  vx::serve::BackendInfo info_;
+  mutable std::mutex mu_;
+  mutable std::mutex stat_mu_;
+  vx::serve::BackendStats stats_{};
+  vx::serve::BackendStats cached_stats_{};
+
+  Hy4StatsOnlySnapshotBackend() {
+    info_.name = "hy4-stats-only-snapshot";
+    info_.n_vocab = 8;
+    info_.eos = {1};
+    info_.max_slots = 1;
+    info_.max_context = 4096;
+    info_.max_rows = 1;
+  }
+
+  const vx::serve::BackendInfo& info() const override { return info_; }
+  int open() override { return 0; }
+  void close(int slot) override { (void)slot; }
+  int position(int slot) const override { return slot == 0 ? 0 : -1; }
+  void prefill(std::vector<vx::serve::PrefillItem>& items) override { (void)items; }
+  void decode(std::vector<vx::serve::DecodeItem>& items) override { (void)items; }
+
+  vx::serve::BackendStats stats() const override {
+    std::lock_guard lk(stat_mu_);
+    return cached_stats_;
+  }
+
+  void set_prefill_tokens(uint64_t value) {
+    std::lock_guard engine_lk(mu_);
+    stats_.prefill_tokens = value;
+    sync_cached_stats_locked();
+  }
+
+  void lock_engine() { mu_.lock(); }
+  void unlock_engine() { mu_.unlock(); }
+
+ private:
+  void sync_cached_stats_locked() {
+    std::lock_guard stat_lk(stat_mu_);
+    cached_stats_ = stats_;
+  }
+};
+
+void test_gemma4_status_json_wake_snapshot_consistency() {
+  // 1. A query paused immediately after its first false load must recheck sleep under stat_mu_.
+  Gemma4StatusSnapshotBackend sleep_backend;
+  sleep_backend.pause_status_after_first_check();
+  std::string sleep_response;
+  std::string sleep_error;
+  std::thread sleep_query([&] {
+    try {
+      sleep_response = sleep_backend.status_json();
+    } catch (const std::exception& e) {
+      sleep_error = e.what();
+    }
+  });
+  const bool sleep_gate_entered = sleep_backend.wait_until_status_first_check();
+  const bool sleep_ok = sleep_backend.sleep();
+  sleep_backend.release_status_after_first_check();
+  sleep_query.join();
+  const json sleep_json = sleep_error.empty() ? json::parse(sleep_response) : json{};
+  check(sleep_gate_entered && sleep_ok && sleep_error.empty() && sleep_json.value("sleeping", false),
+        "gemma4 snapshot race #1: stat_mu_ recheck hides the old engine after sleep");
+
+  // 2. A sleep/wake pair while paused must publish exactly one complete new generation, never a mixed pair.
+  Gemma4StatusSnapshotBackend wake_backend;
+  wake_backend.pause_status_after_first_check();
+  std::string wake_response;
+  std::string wake_error;
+  std::thread wake_query([&] {
+    try {
+      wake_response = wake_backend.status_json();
+    } catch (const std::exception& e) {
+      wake_error = e.what();
+    }
+  });
+  const bool wake_gate_entered = wake_backend.wait_until_status_first_check();
+  const bool transition_sleep_ok = wake_backend.sleep();
+  const bool transition_wake_ok = wake_backend.wake_with_stats(6, 0, 0);
+  wake_backend.release_status_after_first_check();
+  wake_query.join();
+  const json wake_json = wake_error.empty() ? json::parse(wake_response) : json{};
+  const int wake_kv = wake_json.value("kv_ram_layers", -1);
+  const uint64_t wake_prefill = wake_json.value("prefill_tokens", uint64_t{0});
+  const uint64_t wake_decode = wake_json.value("decode_tokens", uint64_t{0});
+  check(wake_gate_entered && transition_sleep_ok && transition_wake_ok && wake_error.empty() &&
+            wake_json.size() == 11 && wake_kv == 6 && wake_prefill == 0 && wake_decode == 0 &&
+            !(wake_kv == 6 && wake_prefill == 120),
+        "gemma4 snapshot race #2: wake publishes new engine info and stats in one critical section");
+
+  // 3. Every observed generation must satisfy the deterministic info/stat mapping under parallel transitions.
+  Gemma4StatusSnapshotBackend stress_backend;
+  stress_backend.sleep();
+  stress_backend.wake_with_stats(1, 100, 10);
+  std::atomic<bool> stress_stop{false};
+  std::atomic<int> observed_generation{1};
+  std::atomic<int> awake_responses{0};
+  std::atomic<int> mixed_responses{0};
+  std::string stress_error;
+  std::thread stress_query([&] {
+    try {
+      while (!stress_stop.load(std::memory_order_acquire)) {
+        const json current = json::parse(stress_backend.status_json());
+        if (current.value("sleeping", false)) continue;
+        const int kv = current.value("kv_ram_layers", -1);
+        const uint64_t prefill = current.value("prefill_tokens", uint64_t{0});
+        const uint64_t decode = current.value("decode_tokens", uint64_t{0});
+        ++awake_responses;
+        if (kv < 1 || prefill != static_cast<uint64_t>(kv) * 100 || decode != static_cast<uint64_t>(kv) * 10) {
+          ++mixed_responses;
+        }
+        observed_generation.store(kv, std::memory_order_release);
+      }
+    } catch (const std::exception& e) {
+      stress_error = e.what();
+    }
+  });
+  bool stress_completed = true;
+  for (int generation = 2; generation <= 256; ++generation) {
+    if (!stress_backend.sleep() ||
+        !stress_backend.wake_with_stats(generation, static_cast<uint64_t>(generation) * 100,
+                                        static_cast<uint64_t>(generation) * 10)) {
+      stress_completed = false;
+      break;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (observed_generation.load(std::memory_order_acquire) != generation &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    if (observed_generation.load(std::memory_order_acquire) != generation) {
+      stress_completed = false;
+      break;
+    }
+  }
+  stress_stop.store(true, std::memory_order_release);
+  stress_query.join();
+  check(stress_completed && stress_error.empty() && awake_responses.load() >= 255 && mixed_responses.load() == 0,
+        "gemma4 snapshot race #3: 255 parallel sleep/wake generations never mix engine info and stats");
+
+  // 4. HY4 keeps the base sleep/status contract and stats() does not wait for the engine mutex.
+  Hy4StatsOnlySnapshotBackend hy4_backend;
+  hy4_backend.set_prefill_tokens(77);
+  hy4_backend.lock_engine();
+  std::mutex hy4_done_mu;
+  std::condition_variable hy4_done_cv;
+  bool hy4_returned = false;
+  uint64_t hy4_prefill = 0;
+  std::thread hy4_stats_query([&] {
+    const auto snapshot = hy4_backend.stats();
+    {
+      std::lock_guard lk(hy4_done_mu);
+      hy4_prefill = snapshot.prefill_tokens;
+      hy4_returned = true;
+    }
+    hy4_done_cv.notify_all();
+  });
+  std::unique_lock hy4_done_lk(hy4_done_mu);
+  const bool hy4_timely = hy4_done_cv.wait_for(hy4_done_lk, std::chrono::milliseconds(500), [&] { return hy4_returned; });
+  hy4_done_lk.unlock();
+  hy4_backend.unlock_engine();
+  hy4_stats_query.join();
+  check(hy4_timely && hy4_returned && hy4_prefill == 77 && !hy4_backend.sleeping() && hy4_backend.status_json() == "{}",
+        "hy4 snapshot race #4: stats is nonblocking and base sleeping/status_json remain unchanged");
+}
+
 void test_dmtp_policy_host() {
   using namespace vx::spec::dflash2;
   // Qwen4 H=2048 defaults to attn_mix + {20, 24, 28, 32, 36}
@@ -8872,6 +9194,7 @@ int main() {
     test_streaming_tool_calls_json_fallback_and_gbnf();
     test_http_endpoints_and_metadata();
     test_metrics_nonblocking_during_prefill();
+    test_gemma4_status_json_wake_snapshot_consistency();
     test_configurable_http_limits();
     test_v061_cross_audit_regressions();
     test_dmtp_policy_host();
